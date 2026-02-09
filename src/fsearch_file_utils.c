@@ -19,6 +19,8 @@
 #define G_LOG_DOMAIN "fsearch-utils"
 
 #include "fsearch_file_utils.h"
+#include "fsearch_database_entry.h"
+#include "fsearch_database_view.h"
 #include "fsearch_limits.h"
 #include "fsearch_string_utils.h"
 #include "fsearch_ui_utils.h"
@@ -27,11 +29,13 @@
 #include <gio/gdesktopappinfo.h>
 #endif
 
-#include <gio/gio.h>
 #include <glib/gi18n.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+
+#define GNOME_DESKTOP_USE_UNSTABLE_API
+#include <libgnome-desktop/gnome-desktop-thumbnail.h>
 
 const char *data_folder_name = "fsearch";
 
@@ -241,12 +245,13 @@ create_uris_launch_context(const char *content_type, GPtrArray *files, FsearchFi
             if (!path) {
                 continue;
             }
-            #ifdef __MACH__
-            GAppInfo *desktop_app_info = g_app_info_create_from_commandline("/usr/bin/open", NULL, G_APP_INFO_CREATE_NONE, NULL);
-            #else
+#ifdef __MACH__
+            GAppInfo *desktop_app_info =
+                g_app_info_create_from_commandline("/usr/bin/open", NULL, G_APP_INFO_CREATE_NONE, NULL);
+#else
             GDesktopAppInfo *desktop_app_info = g_desktop_app_info_new_from_filename(path);
-            #endif
-            
+#endif
+
             if (!desktop_app_info) {
                 add_error_message_with_format(ctx->error_messages,
                                               C_("Will be followed by the file path.",
@@ -573,11 +578,11 @@ fsearch_file_utils_get_file_type(const char *name, gboolean is_dir) {
 
 GIcon *
 fsearch_file_utils_get_desktop_file_icon(const char *path) {
-    #ifdef __MACH__
+#ifdef __MACH__
     g_autoptr(GAppInfo) info = NULL;
-    #else
+#else
     g_autoptr(GAppInfo) info = (GAppInfo *)g_desktop_app_info_new_from_filename(path);
-    #endif
+#endif
 
     if (!info) {
         goto default_icon;
@@ -594,8 +599,242 @@ default_icon:
     return g_themed_icon_new("application-x-executable");
 }
 
+// --- Async thumbnail generation infrastructure ---
+typedef struct {
+    char *uri;
+    char *path;
+    char *content_type;
+    time_t mtime;
+    GnomeDesktopThumbnailFactory *factory;
+    GtkWidget *widget; // widget to redraw when done
+} ThumbnailRequest;
+
+static GThreadPool *thumbnail_pool = NULL;
+static GHashTable *thumbnail_pending = NULL; // set of URIs already queued
+static GMutex thumbnail_pending_mutex;
+static GtkWidget *_thumbnail_redraw_widget = NULL;
+
+void
+fsearch_file_utils_set_thumbnail_redraw_widget(GtkWidget *widget) {
+    _thumbnail_redraw_widget = widget;
+}
+
+static gboolean
+thumbnail_redraw_idle(gpointer user_data) {
+    GtkWidget *widget = GTK_WIDGET(user_data);
+    if (widget && GTK_IS_WIDGET(widget) && gtk_widget_get_realized(widget)) {
+        gtk_widget_queue_draw(widget);
+    }
+    // Reset the pending flag so next batch can schedule another redraw
+    g_object_set_data(G_OBJECT(widget), "thumbnail-redraw-pending", GINT_TO_POINTER(0));
+    return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_debounced_redraw(GtkWidget *widget) {
+    if (!widget || !GTK_IS_WIDGET(widget))
+        return;
+    // Only schedule one redraw per debounce window (150ms)
+    if (GPOINTER_TO_INT(g_object_get_data(G_OBJECT(widget), "thumbnail-redraw-pending"))) {
+        return; // already have a pending redraw
+    }
+    g_object_set_data(G_OBJECT(widget), "thumbnail-redraw-pending", GINT_TO_POINTER(1));
+    // Use g_idle_add to schedule the timeout on the main thread safely if needed,
+    // but g_timeout_add is already main loop attached.
+    // However, we should ensure widget stays alive during the timeout.
+    g_timeout_add(150, thumbnail_redraw_idle, widget);
+}
+
+static void
+thumbnail_generate_worker(gpointer data, gpointer user_data) {
+    (void)user_data;
+    ThumbnailRequest *req = (ThumbnailRequest *)data;
+
+    GdkPixbuf *pixbuf = NULL;
+
+    // For image types, load directly via GdkPixbuf (much more reliable than
+    // gnome_desktop_thumbnail_factory_generate_thumbnail which requires
+    // registered thumbnailers that may not exist for all sizes).
+    if (req->content_type && g_str_has_prefix(req->content_type, "image/")) {
+        pixbuf = gdk_pixbuf_new_from_file_at_scale(req->path, 1024, 1024, TRUE, NULL);
+    }
+    else {
+        // For non-image types, try the factory (videos, PDFs, etc.)
+        pixbuf = gnome_desktop_thumbnail_factory_generate_thumbnail(req->factory, req->uri, req->content_type, NULL, NULL);
+    }
+
+    if (pixbuf) {
+        gnome_desktop_thumbnail_factory_save_thumbnail(req->factory, pixbuf, req->uri, req->mtime, NULL, NULL);
+        g_object_unref(pixbuf);
+    }
+    else {
+        // Thumbnail generation failed, but no warning needed for debug
+    }
+
+    // Remove from pending set
+    g_mutex_lock(&thumbnail_pending_mutex);
+    if (thumbnail_pending) {
+        g_hash_table_remove(thumbnail_pending, req->uri);
+    }
+    g_mutex_unlock(&thumbnail_pending_mutex);
+
+    // Schedule debounced redraw on main thread
+    if (req->widget) {
+        // Pass ownership of the widget reference to the idle callback's notify function
+        g_idle_add_full(G_PRIORITY_LOW, (GSourceFunc)schedule_debounced_redraw, req->widget, g_object_unref);
+    }
+
+    g_free(req->uri);
+    g_free(req->path);
+    g_free(req->content_type);
+    g_free(req);
+}
+
+static void
+ensure_thumbnail_pool(void) {
+    if (!thumbnail_pool) {
+        int num_threads = (int)g_get_num_processors();
+        if (num_threads < 2)
+            num_threads = 2;
+        thumbnail_pool = g_thread_pool_new(thumbnail_generate_worker, NULL, num_threads, FALSE, NULL);
+        thumbnail_pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    }
+}
+
+static void
+queue_thumbnail_generation(GnomeDesktopThumbnailFactory *factory,
+                           const char *uri,
+                           const char *path,
+                           const char *content_type,
+                           time_t mtime,
+                           GtkWidget *widget) {
+    ensure_thumbnail_pool();
+
+    g_mutex_lock(&thumbnail_pending_mutex);
+    if (g_hash_table_contains(thumbnail_pending, uri)) {
+        g_mutex_unlock(&thumbnail_pending_mutex);
+        return; // already queued
+    }
+    g_hash_table_add(thumbnail_pending, g_strdup(uri));
+    g_mutex_unlock(&thumbnail_pending_mutex);
+
+    ThumbnailRequest *req = g_new0(ThumbnailRequest, 1);
+    req->uri = g_strdup(uri);
+    req->path = g_strdup(path);
+    req->content_type = g_strdup(content_type);
+    req->mtime = mtime;
+    req->factory = factory;
+    req->factory = factory;
+    req->widget = widget ? g_object_ref(widget) : NULL;
+
+    g_thread_pool_push(thumbnail_pool, req, NULL);
+}
+
+// --- Pre-generate thumbnails for visible viewport + buffer ---
+typedef struct {
+    FsearchDatabaseView *db_view;
+    GnomeDesktopThumbnailFactory *factory;
+    GtkWidget *widget;
+    uint32_t start_idx;
+    uint32_t end_idx;
+    uint32_t current_idx;
+} PregenContext;
+
+static gboolean
+pregen_thumbnails_idle(gpointer user_data) {
+    PregenContext *ctx = (PregenContext *)user_data;
+    if (!ctx->db_view || !ctx->factory) {
+        g_free(ctx);
+        return G_SOURCE_REMOVE;
+    }
+
+    // Process a batch of 200 entries per idle call
+    uint32_t batch_end = MIN(ctx->current_idx + 200, ctx->end_idx);
+
+    db_view_lock(ctx->db_view);
+    for (uint32_t i = ctx->current_idx; i < batch_end; i++) {
+        if (db_view_entry_get_type_for_idx(ctx->db_view, i) == DATABASE_ENTRY_TYPE_FOLDER) {
+            continue;
+        }
+        GString *path_str = db_view_entry_get_path_full_for_idx(ctx->db_view, i);
+        if (!path_str) {
+            continue;
+        }
+        GString *name_str = db_view_entry_get_name_for_idx(ctx->db_view, i);
+        time_t mtime = db_view_entry_get_mtime_for_idx(ctx->db_view, i);
+
+        g_autofree char *uri = g_filename_to_uri(path_str->str, NULL, NULL);
+        g_autofree char *content_type = name_str ? g_content_type_guess(name_str->str, NULL, 0, NULL) : NULL;
+
+        if (uri && content_type) {
+            // Check if thumbnail already exists
+            char *thumbnail_path = gnome_desktop_thumbnail_factory_lookup(ctx->factory, uri, mtime);
+            if (!thumbnail_path) {
+                if (gnome_desktop_thumbnail_factory_can_thumbnail(ctx->factory, uri, content_type, mtime)) {
+                    queue_thumbnail_generation(ctx->factory, uri, path_str->str, content_type, mtime, ctx->widget);
+                }
+            }
+            else {
+                g_free(thumbnail_path);
+            }
+        }
+
+        g_string_free(path_str, TRUE);
+        if (name_str)
+            g_string_free(name_str, TRUE);
+    }
+    db_view_unlock(ctx->db_view);
+
+    ctx->current_idx = batch_end;
+    if (ctx->current_idx >= ctx->end_idx) {
+        g_free(ctx);
+        return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+}
+
+void
+fsearch_file_utils_pregenerate_thumbnails(FsearchDatabaseView *db_view, gpointer thumbnail_factory) {
+    // Only pre-generate thumbnails for the initially visible rows (approx first 100)
+    // to avoid freezing the UI iterating over millions of results.
+    // Additional thumbnails are generated on-demand via guess_icon during rendering.
+    fsearch_file_utils_pregenerate_thumbnails_for_range(db_view, thumbnail_factory, 0, 100);
+}
+
+void
+fsearch_file_utils_pregenerate_thumbnails_for_range(FsearchDatabaseView *db_view,
+                                                    gpointer thumbnail_factory,
+                                                    uint32_t viewport_start,
+                                                    uint32_t viewport_end) {
+    if (!db_view || !thumbnail_factory) {
+        return;
+    }
+    ensure_thumbnail_pool();
+
+    uint32_t total = db_view_get_num_entries(db_view);
+    if (total == 0) {
+        return;
+    }
+
+    // Buffer: 50 tiles before and after viewport
+    uint32_t buffer = 50;
+    uint32_t start = (viewport_start > buffer) ? viewport_start - buffer : 0;
+    uint32_t end = (viewport_end == 0) ? total : MIN(viewport_end + buffer, total);
+
+    PregenContext *ctx = g_new0(PregenContext, 1);
+    ctx->db_view = db_view;
+    ctx->factory = GNOME_DESKTOP_THUMBNAIL_FACTORY(thumbnail_factory);
+    ctx->widget = _thumbnail_redraw_widget;
+    ctx->start_idx = start;
+    ctx->end_idx = end;
+    ctx->current_idx = start;
+
+    g_idle_add(pregen_thumbnails_idle, ctx);
+}
+// --- End async thumbnail generation ---
+
 GIcon *
-fsearch_file_utils_guess_icon(const char *name, const char *path, bool is_dir) {
+fsearch_file_utils_guess_icon(const char *name, const char *path, bool is_dir, gpointer thumbnail_factory, time_t mtime) {
     if (is_dir) {
         return g_themed_icon_new("folder");
     }
@@ -604,17 +843,35 @@ fsearch_file_utils_guess_icon(const char *name, const char *path, bool is_dir) {
         return fsearch_file_utils_get_desktop_file_icon(path);
     }
 
-    GIcon *icon = fsearch_file_utils_get_thumbnail_icon(path);
-    if (icon) {
-        return icon;
+    g_autofree gchar *content_type = g_content_type_guess(name, NULL, 0, NULL);
+
+    if (thumbnail_factory && content_type) {
+        GnomeDesktopThumbnailFactory *factory = GNOME_DESKTOP_THUMBNAIL_FACTORY(thumbnail_factory);
+        g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+        if (uri) {
+            // Only look up existing thumbnails — never generate during draw
+            char *thumbnail_path = gnome_desktop_thumbnail_factory_lookup(factory, uri, mtime);
+            if (thumbnail_path) {
+                GIcon *icon = g_icon_new_for_string(thumbnail_path, NULL);
+                g_free(thumbnail_path);
+                if (icon)
+                    return icon;
+            }
+            else {
+                // No cached thumbnail — always queue async generation.
+                // We bypass can_thumbnail() because it may return false when no
+                // thumbnailer is registered for XXLARGE, even though we handle
+                // images natively via GdkPixbuf.
+                queue_thumbnail_generation(factory, uri, path, content_type, mtime, _thumbnail_redraw_widget);
+            }
+        }
     }
 
-    g_autofree gchar *content_type = g_content_type_guess(name, NULL, 0, NULL);
     if (!content_type) {
         return g_themed_icon_new(DEFAULT_FILE_ICON_NAME);
     }
 
-    icon = g_content_type_get_icon(content_type);
+    GIcon *icon = g_content_type_get_icon(content_type);
 
     return icon ? icon : g_themed_icon_new(DEFAULT_FILE_ICON_NAME);
 }
@@ -664,7 +921,7 @@ fsearch_file_utils_get_thumbnail_icon(const char *path) {
     if (!g_file) {
         return NULL;
     }
-    
+
     g_autoptr(GFileInfo) file_info = g_file_query_info(g_file, "thumbnail::path", 0, NULL, NULL);
     if (!file_info) {
         return NULL;

@@ -64,6 +64,7 @@ struct _FsearchApplicationWindow {
     GtkWidget *main_search_overlay_stack;
 
     GtkWidget *statusbar;
+    GtkWidget *thumbnail_scale;
 
     char *active_filter_name;
 
@@ -763,6 +764,165 @@ fsearch_application_window_init_overlays(FsearchApplicationWindow *win) {
 }
 
 static void
+on_thumbnail_scale_value_changed(GtkRange *range, gpointer user_data) {
+    FsearchApplicationWindow *win = (FsearchApplicationWindow *)user_data;
+    int value = (int)gtk_range_get_value(range);
+    FsearchConfig *config = fsearch_application_get_config(FSEARCH_APPLICATION_DEFAULT);
+    config->thumbnail_height = (uint32_t)value;
+    if (win->result_view && win->result_view->list_view) {
+        fsearch_list_view_set_min_row_height(win->result_view->list_view, (uint32_t)value);
+        fsearch_list_view_set_tile_size(win->result_view->list_view, value > 0 ? value : 128);
+    }
+}
+
+static void
+fsearch_list_view_draw_tile(cairo_t *cr,
+                            GdkWindow *bin_window,
+                            PangoLayout *layout,
+                            GtkStyleContext *context,
+                            cairo_rectangle_int_t *rect,
+                            uint32_t row,
+                            gboolean tile_selected,
+                            gboolean tile_focused,
+                            gboolean tile_hovered,
+                            gpointer user_data) {
+    FsearchApplicationWindow *win = FSEARCH_APPLICATION_WINDOW(user_data);
+    if (!win->result_view->database_view) {
+        return;
+    }
+
+    fsearch_result_view_draw_tile(win->result_view,
+                                  cr,
+                                  bin_window,
+                                  layout,
+                                  context,
+                                  rect,
+                                  row,
+                                  tile_selected,
+                                  tile_focused,
+                                  tile_hovered);
+}
+
+static void
+on_sort_combo_changed(GtkComboBoxText *combo, gpointer user_data) {
+    FsearchApplicationWindow *win = (FsearchApplicationWindow *)user_data;
+    if (!win->result_view || !win->result_view->database_view)
+        return;
+    int active = gtk_combo_box_get_active(GTK_COMBO_BOX(combo));
+    FsearchDatabaseIndexType sort_order;
+    switch (active) {
+    case 0:
+        sort_order = DATABASE_INDEX_TYPE_NAME;
+        break;
+    case 1:
+        sort_order = DATABASE_INDEX_TYPE_SIZE;
+        break;
+    case 2:
+        sort_order = DATABASE_INDEX_TYPE_MODIFICATION_TIME;
+        break;
+    case 3:
+        sort_order = DATABASE_INDEX_TYPE_CREATION_TIME;
+        break;
+    default:
+        sort_order = DATABASE_INDEX_TYPE_NAME;
+        break;
+    }
+    GtkSortType sort_type = fsearch_list_view_get_sort_type(win->result_view->list_view);
+    db_view_set_sort_order(win->result_view->database_view, sort_order, sort_type);
+}
+
+static void
+on_sort_direction_toggled(GtkToggleButton *button, gpointer user_data) {
+    FsearchApplicationWindow *win = (FsearchApplicationWindow *)user_data;
+    if (!win->result_view || !win->result_view->database_view)
+        return;
+    gboolean desc = gtk_toggle_button_get_active(button);
+    GtkSortType sort_type = desc ? GTK_SORT_DESCENDING : GTK_SORT_ASCENDING;
+    FsearchDatabaseIndexType sort_order = db_view_get_sort_order(win->result_view->database_view);
+    db_view_set_sort_order(win->result_view->database_view, sort_order, sort_type);
+}
+
+static void
+on_tile_view_toggled(GtkToggleButton *button, gpointer user_data) {
+    FsearchApplicationWindow *win = (FsearchApplicationWindow *)user_data;
+    if (!win->result_view || !win->result_view->list_view)
+        return;
+    gboolean active = gtk_toggle_button_get_active(button);
+    fsearch_list_view_set_view_mode(win->result_view->list_view,
+                                    active ? FSEARCH_LIST_VIEW_MODE_TILE : FSEARCH_LIST_VIEW_MODE_LIST);
+}
+
+// Filter toggle button data key: "filter-index" stores the combobox index (int)
+static void
+on_filter_toggle(GtkToggleButton *button, gpointer user_data) {
+    FsearchApplicationWindow *win = (FsearchApplicationWindow *)user_data;
+    gboolean active = gtk_toggle_button_get_active(button);
+    int filter_idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(button), "filter-index"));
+
+    if (active) {
+        // Untoggle other filter buttons
+        GtkWidget *parent = gtk_widget_get_parent(GTK_WIDGET(button));
+        GList *children = gtk_container_get_children(GTK_CONTAINER(parent));
+        for (GList *l = children; l; l = l->next) {
+            GtkWidget *child = l->data;
+            if (GTK_IS_TOGGLE_BUTTON(child) && child != GTK_WIDGET(button)) {
+                int child_idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(child), "filter-index"));
+                if (child_idx > 0) { // only untoggle filter buttons, not tile toggle
+                    g_signal_handlers_block_by_func(child, on_filter_toggle, win);
+                    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(child), FALSE);
+                    g_signal_handlers_unblock_by_func(child, on_filter_toggle, win);
+                }
+            }
+        }
+        g_list_free(children);
+        gtk_combo_box_set_active(GTK_COMBO_BOX(win->filter_combobox), filter_idx);
+    }
+    else {
+        gtk_combo_box_set_active(GTK_COMBO_BOX(win->filter_combobox), 0); // All
+    }
+}
+
+static void
+collect_uri_for_drag(gpointer key, gpointer value, gpointer user_data) {
+    (void)key;
+    FsearchDatabaseEntry *entry = (FsearchDatabaseEntry *)value;
+    GString **uri_str = (GString **)user_data;
+    GString *path = db_entry_get_path_full(entry);
+    if (path) {
+        g_autofree char *uri = g_filename_to_uri(path->str, NULL, NULL);
+        if (uri) {
+            g_string_append(*uri_str, uri);
+            g_string_append(*uri_str, "\r\n");
+        }
+        g_string_free(path, TRUE);
+    }
+}
+
+static void
+on_drag_data_get(GtkWidget *widget,
+                 GdkDragContext *context,
+                 GtkSelectionData *data,
+                 guint info,
+                 guint time,
+                 gpointer user_data) {
+    (void)widget;
+    (void)context;
+    (void)info;
+    (void)time;
+    FsearchApplicationWindow *win = (FsearchApplicationWindow *)user_data;
+    GString *uri_str = g_string_new(NULL);
+    fsearch_application_window_selection_for_each(win, (GHFunc)collect_uri_for_drag, &uri_str);
+    if (uri_str->len > 0) {
+        gtk_selection_data_set(data,
+                               gdk_atom_intern("text/uri-list", FALSE),
+                               8,
+                               (const guchar *)uri_str->str,
+                               (gint)uri_str->len);
+    }
+    g_string_free(uri_str, TRUE);
+}
+
+static void
 fsearch_application_window_init_listview(FsearchApplicationWindow *win) {
     g_assert(FSEARCH_IS_APPLICATION_WINDOW(win));
 
@@ -787,6 +947,7 @@ fsearch_application_window_init_listview(FsearchApplicationWindow *win) {
                                              on_listview_row_num_selected,
                                              win);
     fsearch_list_view_set_single_click_activate(list_view, config->single_click_open);
+    fsearch_list_view_set_min_row_height(list_view, config->thumbnail_height);
     gtk_widget_set_has_tooltip(GTK_WIDGET(list_view), config->enable_list_tooltips);
 
     add_columns(list_view, config);
@@ -795,7 +956,101 @@ fsearch_application_window_init_listview(FsearchApplicationWindow *win) {
     g_signal_connect_object(list_view, "row-activated", G_CALLBACK(on_fsearch_list_view_row_activated), win, G_CONNECT_AFTER);
     g_signal_connect(list_view, "key-press-event", G_CALLBACK(on_listview_key_press_event), win);
 
+    // Set up drag & drop source (text/uri-list)
+    static GtkTargetEntry drag_targets[] = {
+        {"text/uri-list", 0, 0},
+    };
+    gtk_drag_source_set(GTK_WIDGET(list_view), GDK_BUTTON1_MASK, drag_targets, 1, GDK_ACTION_COPY);
+    g_signal_connect(list_view, "drag-data-get", G_CALLBACK(on_drag_data_get), win);
+
     win->result_view->list_view = list_view;
+
+    // Set up tile view support
+    int tile_size = config->thumbnail_height > 0 ? config->thumbnail_height : 128;
+    fsearch_list_view_set_tile_size(list_view, tile_size);
+    fsearch_list_view_set_draw_tile_func(list_view, fsearch_list_view_draw_tile, win);
+
+    // Set widget for async thumbnail redraw
+    fsearch_file_utils_set_thumbnail_redraw_widget(GTK_WIDGET(list_view));
+
+    // Create thumbnail size slider
+    GtkWidget *slider_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(slider_box, 6);
+    gtk_widget_set_margin_end(slider_box, 6);
+    gtk_widget_set_margin_top(slider_box, 2);
+    gtk_widget_set_margin_bottom(slider_box, 2);
+
+    // Add tile view toggle button (start active = tile view default)
+    GtkWidget *tile_toggle = gtk_toggle_button_new();
+    GtkWidget *tile_icon = gtk_image_new_from_icon_name("view-grid-symbolic", GTK_ICON_SIZE_SMALL_TOOLBAR);
+    gtk_button_set_image(GTK_BUTTON(tile_toggle), tile_icon);
+    gtk_widget_set_tooltip_text(tile_toggle, "Toggle Tile View");
+    gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(tile_toggle), TRUE);
+    fsearch_list_view_set_view_mode(list_view, FSEARCH_LIST_VIEW_MODE_TILE);
+    g_signal_connect(tile_toggle, "toggled", G_CALLBACK(on_tile_view_toggled), win);
+    gtk_box_pack_start(GTK_BOX(slider_box), tile_toggle, FALSE, FALSE, 0);
+
+    // Add sort combo box
+    GtkWidget *sort_combo = gtk_combo_box_text_new();
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(sort_combo), "Name");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(sort_combo), "Size");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(sort_combo), "Date Modified");
+    gtk_combo_box_text_append_text(GTK_COMBO_BOX_TEXT(sort_combo), "Date Created");
+    gtk_combo_box_set_active(GTK_COMBO_BOX(sort_combo), 3);
+    gtk_widget_set_tooltip_text(sort_combo, "Sort by");
+    g_signal_connect(sort_combo, "changed", G_CALLBACK(on_sort_combo_changed), win);
+    gtk_box_pack_start(GTK_BOX(slider_box), sort_combo, FALSE, FALSE, 0);
+
+    // Add sort direction toggle (ascending/descending)
+    GtkWidget *sort_dir_btn = gtk_toggle_button_new();
+    GtkWidget *sort_dir_icon = gtk_image_new_from_icon_name("view-sort-descending-symbolic", GTK_ICON_SIZE_SMALL_TOOLBAR);
+    gtk_button_set_image(GTK_BUTTON(sort_dir_btn), sort_dir_icon);
+    gtk_widget_set_tooltip_text(sort_dir_btn, "Sort Descending");
+    g_signal_connect(sort_dir_btn, "toggled", G_CALLBACK(on_sort_direction_toggled), win);
+    gtk_box_pack_start(GTK_BOX(slider_box), sort_dir_btn, FALSE, FALSE, 0);
+
+    // Separator before filter buttons
+    GtkWidget *sep = gtk_separator_new(GTK_ORIENTATION_VERTICAL);
+    gtk_box_pack_start(GTK_BOX(slider_box), sep, FALSE, FALSE, 4);
+
+    // Quick filter toggle buttons: Pictures (7), Videos (8), Documents (6)
+    const struct {
+        const char *label;
+        const char *icon;
+        const char *tooltip;
+        int filter_idx;
+    } filters[] = {
+        {"🖼", NULL, "Pictures", 7},
+        {"🎬", NULL, "Videos", 8},
+        {"📄", NULL, "Documents", 6},
+    };
+    for (int i = 0; i < 3; i++) {
+        GtkWidget *btn = gtk_toggle_button_new_with_label(filters[i].label);
+        gtk_widget_set_tooltip_text(btn, filters[i].tooltip);
+        g_object_set_data(G_OBJECT(btn), "filter-index", GINT_TO_POINTER(filters[i].filter_idx));
+        g_signal_connect(btn, "toggled", G_CALLBACK(on_filter_toggle), win);
+        gtk_box_pack_start(GTK_BOX(slider_box), btn, FALSE, FALSE, 0);
+    }
+
+    GtkWidget *slider_icon = gtk_image_new_from_icon_name("zoom-fit-best-symbolic", GTK_ICON_SIZE_SMALL_TOOLBAR);
+    gtk_box_pack_start(GTK_BOX(slider_box), slider_icon, FALSE, FALSE, 0);
+
+    GtkWidget *scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0, 800, 16);
+    gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
+    gtk_range_set_value(GTK_RANGE(scale), (double)config->thumbnail_height);
+    gtk_widget_set_size_request(scale, 150, -1);
+    gtk_widget_set_tooltip_text(scale, "Thumbnail Size");
+    gtk_scale_add_mark(GTK_SCALE(scale), 0, GTK_POS_BOTTOM, NULL);
+    gtk_scale_add_mark(GTK_SCALE(scale), 128, GTK_POS_BOTTOM, NULL);
+    gtk_scale_add_mark(GTK_SCALE(scale), 256, GTK_POS_BOTTOM, NULL);
+    gtk_scale_add_mark(GTK_SCALE(scale), 512, GTK_POS_BOTTOM, NULL);
+    gtk_scale_add_mark(GTK_SCALE(scale), 800, GTK_POS_BOTTOM, NULL);
+    g_signal_connect(scale, "value-changed", G_CALLBACK(on_thumbnail_scale_value_changed), win);
+    gtk_box_pack_start(GTK_BOX(slider_box), scale, FALSE, FALSE, 0);
+
+    win->thumbnail_scale = slider_box;
+    gtk_widget_show_all(slider_box);
+    gtk_box_pack_end(GTK_BOX(win->main_box), slider_box, FALSE, FALSE, 0);
 }
 
 static void
@@ -979,6 +1234,8 @@ fsearch_window_db_view_content_changed_cb(gpointer data) {
     }
     else {
         gtk_widget_hide(win->main_search_overlay_stack);
+        // Pre-generate thumbnails for all results
+        fsearch_file_utils_pregenerate_thumbnails(win->result_view->database_view, win->result_view->thumbnail_factory);
     }
     return G_SOURCE_REMOVE;
 }
@@ -1114,6 +1371,9 @@ get_sort_type_for_name(const char *name) {
     else if (!strcmp(name, DATABASE_INDEX_TYPE_MODIFICATION_TIME_STRING)) {
         return DATABASE_INDEX_TYPE_MODIFICATION_TIME;
     }
+    else if (!strcmp(name, DATABASE_INDEX_TYPE_CREATION_TIME_STRING)) {
+        return DATABASE_INDEX_TYPE_CREATION_TIME;
+    }
     else if (!strcmp(name, DATABASE_INDEX_TYPE_EXTENSION_STRING)) {
         return DATABASE_INDEX_TYPE_EXTENSION;
     }
@@ -1137,6 +1397,9 @@ get_sort_name_for_type(FsearchDatabaseIndexType type) {
         break;
     case DATABASE_INDEX_TYPE_MODIFICATION_TIME:
         name = DATABASE_INDEX_TYPE_MODIFICATION_TIME_STRING;
+        break;
+    case DATABASE_INDEX_TYPE_CREATION_TIME:
+        name = DATABASE_INDEX_TYPE_CREATION_TIME_STRING;
         break;
     case DATABASE_INDEX_TYPE_EXTENSION:
         name = DATABASE_INDEX_TYPE_EXTENSION_STRING;
@@ -1230,7 +1493,7 @@ fsearch_application_window_added(FsearchApplicationWindow *win, FsearchApplicati
     FsearchConfig *config = fsearch_application_get_config(app);
 
     FsearchDatabaseIndexType sort_order = config->restore_sort_order ? get_sort_type_for_name(config->sort_by)
-                                                                     : DATABASE_INDEX_TYPE_NAME;
+                                                                     : DATABASE_INDEX_TYPE_CREATION_TIME;
     if (sort_order == DATABASE_INDEX_TYPE_FILETYPE) {
         // file type order is not indexed, so it would make startup really slow
         // -> fall back to sort by name instead
@@ -1238,7 +1501,7 @@ fsearch_application_window_added(FsearchApplicationWindow *win, FsearchApplicati
     }
     GtkSortType sort_type = config->restore_sort_order
                               ? (config->sort_ascending ? GTK_SORT_ASCENDING : GTK_SORT_DESCENDING)
-                              : GTK_SORT_ASCENDING;
+                              : GTK_SORT_DESCENDING;
 
     FsearchFilter *filter = get_active_filter(win);
     win->result_view->database_view = db_view_new(get_query_text(win),
@@ -1365,6 +1628,7 @@ fsearch_application_window_update_listview_config(FsearchApplicationWindow *win)
     FsearchConfig *config = fsearch_application_get_config(FSEARCH_APPLICATION_DEFAULT);
     fsearch_list_view_set_single_click_activate(win->result_view->list_view, config->single_click_open);
     gtk_widget_set_has_tooltip(GTK_WIDGET(win->result_view->list_view), config->enable_list_tooltips);
+    fsearch_list_view_set_min_row_height(win->result_view->list_view, config->thumbnail_height);
 
     fsearch_application_window_redraw_listview(win);
 }

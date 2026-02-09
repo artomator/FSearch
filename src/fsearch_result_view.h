@@ -3,6 +3,9 @@
 #include "fsearch_database_view.h"
 #include "fsearch_list_view.h"
 
+#define GNOME_DESKTOP_USE_UNSTABLE_API
+#include <libgnome-desktop/gnome-desktop-thumbnail.h>
+
 typedef struct {
     FsearchDatabaseView *database_view;
     FsearchListView *list_view;
@@ -10,6 +13,9 @@ typedef struct {
     GHashTable *row_cache;
     GHashTable *pixbuf_cache;
     GHashTable *app_gicon_cache;
+    GHashTable *surface_cache; // path -> cairo_surface_t* cache
+
+    GnomeDesktopThumbnailFactory *thumbnail_factory;
 
     // remember the row height from the last draw call
     // when it changes we need to reset the icon cache
@@ -48,3 +54,15 @@ fsearch_result_view_draw_row(FsearchResultView *view,
                              gboolean row_focused,
                              gboolean row_hovered,
                              gboolean right_to_left_text);
+
+void
+fsearch_result_view_draw_tile(FsearchResultView *result_view,
+                              cairo_t *cr,
+                              GdkWindow *bin_window,
+                              PangoLayout *layout,
+                              GtkStyleContext *context,
+                              cairo_rectangle_int_t *rect,
+                              uint32_t row,
+                              gboolean tile_selected,
+                              gboolean tile_focused,
+                              gboolean tile_hovered);

@@ -27,13 +27,15 @@
 #include "fsearch_config.h"
 #include "fsearch_database.h"
 #include "fsearch_file_utils.h"
+#include "fsearch_index.h"
 #include "fsearch_limits.h"
+#include "fsearch_monitor.h"
 #include "fsearch_preferences_ui.h"
+#include "fsearch_preview.h"
 #include "fsearch_ui_utils.h"
 #include "fsearch_window.h"
 #include "icon_resources.h"
 #include "ui_resources.h"
-#include "fsearch_preview.h"
 #include <glib.h>
 #include <glib/gi18n.h>
 #include <limits.h>
@@ -62,6 +64,9 @@ struct _FsearchApplication {
     int num_database_update_active;
     GMutex mutex;
 
+    FsearchMonitor *monitor;
+    gint64 last_scan_finished_time;
+
     bool is_shutting_down;
 };
 
@@ -75,6 +80,9 @@ enum {
     FSEARCH_SIGNAL_DATABASE_LOAD_STARTED,
     NUM_FSEARCH_SIGNALS
 };
+
+static bool
+monitor_filter_cb(const char *path, gpointer user_data);
 
 typedef enum FsearchDatabaseActionType {
     FSEARCH_DATABASE_ACTION_SCAN,
@@ -194,6 +202,7 @@ on_database_update_finished(gpointer user_data) {
         action_set_enabled("cancel_update_database", FALSE);
     }
     fsearch_application_state_unlock(self);
+    self->last_scan_finished_time = g_get_monotonic_time();
     g_signal_emit(self, fsearch_signals[FSEARCH_SIGNAL_DATABASE_UPDATE_FINISHED], 0);
     return G_SOURCE_REMOVE;
 }
@@ -235,8 +244,14 @@ database_scan_started_cb(gpointer user_data) {
 
 static void
 database_scan_and_save(FsearchApplication *app, FsearchDatabase *db) {
+    // Stop the reader thread — keep existing watches in the kernel.
+    if (app->monitor) {
+        fsearch_monitor_stop(app->monitor);
+    }
+
     const bool scan_successful =
         db_scan(db, app->db_thread_cancellable, app->config->show_indexing_status ? database_notify_status_cb : NULL);
+
     if (scan_successful && !g_cancellable_is_cancelled(app->db_thread_cancellable)) {
         g_autofree gchar *db_path = fsearch_application_get_database_dir();
         if (db_path) {
@@ -246,6 +261,21 @@ database_scan_and_save(FsearchApplication *app, FsearchDatabase *db) {
             db_save(db, db_path);
         }
     }
+
+    // Re-walk indexed paths to add watches for any newly added locations.
+    // For paths already watched, inotify_add_watch is idempotent (returns same wd).
+    if (app->monitor && scan_successful) {
+        for (GList *l = app->config->indexes; l; l = l->next) {
+            FsearchIndex *idx = l->data;
+            if (idx->enabled && idx->path) {
+                fsearch_monitor_add_path_recursive(app->monitor, idx->path, monitor_filter_cb, app);
+            }
+        }
+        fsearch_monitor_start(app->monitor);
+    }
+    else if (app->monitor) {
+        fsearch_monitor_start(app->monitor);
+    }
 }
 
 static void
@@ -254,10 +284,26 @@ database_load(FsearchApplication *app, FsearchDatabase *db) {
     if (!db_file_path) {
         return;
     }
-    if (!db_load(db, db_file_path, app->config->show_indexing_status ? database_notify_status_cb : NULL)
-        && !app->config->update_database_on_launch) {
+    bool load_ok = db_load(db, db_file_path, app->config->show_indexing_status ? database_notify_status_cb : NULL);
+    if (!load_ok && !app->config->update_database_on_launch) {
         // load failed -> trigger rescan
         g_idle_add(on_database_scan_enqueue, NULL);
+        return;
+    }
+
+    // After successful load from cache, set up filesystem watches
+    // (db_scan was not run, so watches weren't set up during scan)
+    if (load_ok && app->monitor) {
+        g_warning("[monitor] Setting up watches after database load...");
+        fsearch_monitor_clear(app->monitor);
+        for (GList *l = app->config->indexes; l; l = l->next) {
+            FsearchIndex *idx = l->data;
+            if (idx->enabled && idx->path) {
+                g_warning("[monitor] Recursively watching: %s", idx->path);
+                fsearch_monitor_add_path_recursive(app->monitor, idx->path, monitor_filter_cb, app);
+            }
+        }
+        fsearch_monitor_start(app->monitor);
     }
 }
 
@@ -560,6 +606,7 @@ fsearch_application_shutdown(GApplication *app) {
     // close the preview
     fsearch_preview_call_close();
 
+    g_clear_pointer(&fsearch->monitor, fsearch_monitor_free);
     g_clear_pointer(&fsearch->db, db_unref);
     g_clear_object(&fsearch->db_thread_cancellable);
 
@@ -614,6 +661,87 @@ set_accels_for_escape(GApplication *app) {
         set_accel_for_action(app, "win.hide_window", "Escape");
         set_accel_for_action(app, "app.quit", "<control>q");
     }
+}
+
+static bool
+monitor_filter_cb(const char *path, gpointer user_data) {
+    FsearchApplication *app = user_data;
+
+    // Check if path is the FSearch database directory
+    // We want to avoid infinite loops from db_save
+    // Usually ~/.local/share/fsearch
+    static char *fsearch_data_dir = NULL;
+    if (!fsearch_data_dir) {
+        fsearch_data_dir = g_build_filename(g_get_user_data_dir(), "fsearch", NULL);
+    }
+
+    // Check if path is or inside fsearch data dir
+    // We use g_str_has_prefix after appending slash to ensure we don't match prefixes
+    // But exact match is also excluded.
+    if (g_strcmp0(path, fsearch_data_dir) == 0) {
+        return false;
+    }
+
+    // Check if it's a subdirectory of data dir
+    char *prefix = g_strdup_printf("%s%c", fsearch_data_dir, G_DIR_SEPARATOR);
+    bool inside_data_dir = g_str_has_prefix(path, prefix);
+    g_free(prefix);
+
+    if (inside_data_dir) {
+        return false;
+    }
+
+    // Check hidden files
+    if (app->config->exclude_hidden_items) {
+        const char *basename = strrchr(path, G_DIR_SEPARATOR);
+        basename = basename ? basename + 1 : path;
+        if (basename[0] == '.') {
+            return false;
+        }
+    }
+
+    // Check exclude patterns
+    if (db_is_directory_excluded(app->db, path)) {
+        return false;
+    }
+
+    return true;
+}
+
+static void
+monitor_change_cb(GList *changed_dirs, gpointer user_data) {
+    FsearchApplication *self = FSEARCH_APPLICATION(user_data);
+    if (self->is_shutting_down) {
+        g_list_free_full(changed_dirs, g_free);
+        return;
+    }
+    // Don't trigger another scan if one is already running
+    fsearch_application_state_lock(self);
+    int active = self->num_database_update_active;
+    fsearch_application_state_unlock(self);
+    if (active > 0) {
+        g_warning("[monitor] Skipping rescan — database update already in progress");
+        g_list_free_full(changed_dirs, g_free);
+        return;
+    }
+    // Cooldown: skip events for 3 seconds after a scan finishes
+    gint64 now = g_get_monotonic_time();
+    gint64 elapsed_us = now - self->last_scan_finished_time;
+    if (self->last_scan_finished_time > 0 && elapsed_us < 3 * G_USEC_PER_SEC) {
+        g_list_free_full(changed_dirs, g_free);
+        return;
+    }
+
+    // Perform targeted rescan on the existing database
+    if (self->db) {
+        g_warning("[monitor] Targeted rescan of %u directories", g_list_length(changed_dirs));
+        if (db_rescan_directories(self->db, changed_dirs)) {
+            // Notify views to refresh
+            g_signal_emit(self, fsearch_signals[FSEARCH_SIGNAL_DATABASE_UPDATE_FINISHED], 0);
+        }
+    }
+
+    g_list_free_full(changed_dirs, g_free);
 }
 
 static void
@@ -682,6 +810,9 @@ fsearch_application_startup(GApplication *app) {
 
     fsearch->db_pool = g_thread_pool_new(database_pool_func, app, 1, TRUE, NULL);
     fsearch->is_shutting_down = false;
+
+    // Create filesystem monitor with 2-second debounce
+    fsearch->monitor = fsearch_monitor_new(monitor_change_cb, fsearch, 2000);
 }
 
 static GActionEntry fsearch_app_entries[] = {

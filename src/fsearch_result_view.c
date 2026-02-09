@@ -15,32 +15,30 @@
 
 static int32_t
 get_icon_size_for_height(int32_t height) {
-    if (height < 24) {
+    if (height <= 4) {
         return 16;
     }
-    if (height < 32) {
-        return 24;
-    }
-    if (height < 48) {
-        return 32;
-    }
-    return 48;
+    return height - 4;
 }
 
 static void
 reset_icon_caches(FsearchResultView *result_view) {
     g_hash_table_remove_all(result_view->pixbuf_cache);
     g_hash_table_remove_all(result_view->app_gicon_cache);
+    g_hash_table_remove_all(result_view->surface_cache);
 }
 
 static void
 maybe_reset_icon_caches(FsearchResultView *result_view) {
-    const uint32_t cached_icon_limit = 200;
+    const uint32_t cached_icon_limit = 2000;
     if (g_hash_table_size(result_view->pixbuf_cache) > cached_icon_limit) {
         g_hash_table_remove_all(result_view->pixbuf_cache);
     }
     if (g_hash_table_size(result_view->app_gicon_cache) > cached_icon_limit) {
         g_hash_table_remove_all(result_view->app_gicon_cache);
+    }
+    if (g_hash_table_size(result_view->surface_cache) > cached_icon_limit) {
+        g_hash_table_remove_all(result_view->surface_cache);
     }
 }
 
@@ -104,6 +102,12 @@ get_icon_surface(FsearchResultView *result_view,
                  int32_t scale_factor) {
     maybe_reset_icon_caches(result_view);
 
+    // Check surface cache first (keyed by path)
+    cairo_surface_t *cached_surface = g_hash_table_lookup(result_view->surface_cache, path);
+    if (cached_surface) {
+        return cairo_surface_reference(cached_surface);
+    }
+
     g_autoptr(GIcon) icon = NULL;
     struct stat buffer;
     if (lstat(path, &buffer)) {
@@ -113,7 +117,11 @@ get_icon_surface(FsearchResultView *result_view,
         icon = get_desktop_file_icon(result_view, path);
     }
     else {
-        icon = fsearch_file_utils_guess_icon(name, path, type == DATABASE_ENTRY_TYPE_FOLDER);
+        icon = fsearch_file_utils_guess_icon(name,
+                                             path,
+                                             type == DATABASE_ENTRY_TYPE_FOLDER,
+                                             result_view->thumbnail_factory,
+                                             buffer.st_mtime);
     }
 
     GdkPixbuf *pixbuf = get_pixbuf_from_gicon(result_view, icon, icon_size, scale_factor);
@@ -121,7 +129,16 @@ get_icon_surface(FsearchResultView *result_view,
         return NULL;
     }
 
-    return gdk_cairo_surface_create_from_pixbuf(pixbuf, scale_factor, win);
+    cairo_surface_t *surface = gdk_cairo_surface_create_from_pixbuf(pixbuf, scale_factor, win);
+    if (surface) {
+        // Only cache if icon is a real thumbnail (file-based), not a generic themed icon.
+        // Generic icons should not be cached so they get replaced when the thumbnail is ready.
+        bool is_thumbnail = G_IS_FILE_ICON(icon) || G_IS_LOADABLE_ICON(icon);
+        if (is_thumbnail || type == DATABASE_ENTRY_TYPE_FOLDER) {
+            g_hash_table_insert(result_view->surface_cache, g_strdup(path), cairo_surface_reference(surface));
+        }
+    }
+    return surface;
 }
 
 typedef struct {
@@ -428,11 +445,26 @@ fsearch_result_view_draw_row(FsearchResultView *result_view,
                         dx += icon_size + 2 * ROW_PADDING_X;
                     }
                     dw += icon_size + 2 * ROW_PADDING_X;
-                    gtk_render_icon_surface(context,
-                                            cr,
-                                            icon_surface,
-                                            x_icon,
-                                            rect->y + floor((rect->height - icon_size) / 2.0));
+                    int surface_w = cairo_image_surface_get_width(icon_surface);
+                    int surface_h = cairo_image_surface_get_height(icon_surface);
+                    int scale_factor = gdk_window_get_scale_factor(bin_window);
+                    if (scale_factor > 1) {
+                        surface_w /= scale_factor;
+                        surface_h /= scale_factor;
+                    }
+                    double scale_x = (double)icon_size / (double)(surface_w > 0 ? surface_w : 1);
+                    double scale_y = (double)icon_size / (double)(surface_h > 0 ? surface_h : 1);
+                    double scale = MIN(scale_x, scale_y);
+                    int scaled_w = (int)(surface_w * scale);
+                    int scaled_h = (int)(surface_h * scale);
+                    int y_icon = rect->y + (rect->height - scaled_h) / 2;
+                    int x_center = x_icon + (icon_size - scaled_w) / 2;
+                    cairo_save(cr);
+                    cairo_translate(cr, x_center, y_icon);
+                    cairo_scale(cr, scale, scale);
+                    cairo_set_source_surface(cr, icon_surface, 0, 0);
+                    cairo_paint(cr);
+                    cairo_restore(cr);
                     g_clear_pointer(&icon_surface, cairo_surface_destroy);
                 }
             }
@@ -462,7 +494,7 @@ fsearch_result_view_draw_row(FsearchResultView *result_view,
             set_attributes(layout, ctx->match_data, column->type);
         }
 
-        if(!right_to_left_text) {
+        if (!right_to_left_text) {
             pango_layout_set_alignment(layout, PANGO_ALIGN_LEFT);
             pango_layout_set_auto_dir(layout, FALSE);
         }
@@ -476,6 +508,107 @@ fsearch_result_view_draw_row(FsearchResultView *result_view,
         x += column->effective_width;
         cairo_restore(cr);
     }
+    gtk_style_context_restore(context);
+}
+
+void
+fsearch_result_view_draw_tile(FsearchResultView *result_view,
+                              cairo_t *cr,
+                              GdkWindow *bin_window,
+                              PangoLayout *layout,
+                              GtkStyleContext *context,
+                              cairo_rectangle_int_t *rect,
+                              uint32_t row,
+                              gboolean tile_selected,
+                              gboolean tile_focused,
+                              gboolean tile_hovered) {
+    if (!result_view || !result_view->database_view) {
+        return;
+    }
+
+    const int32_t thumb_area = rect->width - 4;
+    const int32_t icon_size = thumb_area > 16 ? thumb_area : 16;
+
+    if (result_view->row_height != rect->height) {
+        reset_icon_caches(result_view);
+    }
+    result_view->row_height = rect->height;
+
+    DrawRowContext *ctx = draw_row_ctx_get(result_view, row, bin_window, icon_size);
+    if (!ctx) {
+        return;
+    }
+
+    GtkStateFlags flags = gtk_style_context_get_state(context);
+    if (tile_selected) {
+        flags |= GTK_STATE_FLAG_SELECTED;
+    }
+    if (tile_focused) {
+        flags |= GTK_STATE_FLAG_FOCUSED;
+    }
+
+    gtk_style_context_save(context);
+    gtk_style_context_set_state(context, flags);
+
+    // Draw tile background
+    gtk_render_background(context, cr, rect->x, rect->y, rect->width, rect->height);
+
+    if (tile_hovered) {
+        GdkRGBA color = {};
+        gtk_style_context_get_color(context, flags, &color);
+        color.alpha = 0.08;
+        cairo_save(cr);
+        gdk_cairo_set_source_rgba(cr, &color);
+        cairo_rectangle(cr, rect->x, rect->y, rect->width, rect->height);
+        cairo_fill(cr);
+        cairo_restore(cr);
+    }
+
+    // Draw thumbnail
+    cairo_surface_t *icon_surface = get_icon_surface(result_view,
+                                                     bin_window,
+                                                     ctx->name->str,
+                                                     ctx->full_path->str,
+                                                     ctx->entry_type,
+                                                     icon_size,
+                                                     gdk_window_get_scale_factor(bin_window));
+    if (icon_surface) {
+        int surface_w = cairo_image_surface_get_width(icon_surface);
+        int surface_h = cairo_image_surface_get_height(icon_surface);
+        int scale_factor = gdk_window_get_scale_factor(bin_window);
+        if (scale_factor > 1) {
+            surface_w /= scale_factor;
+            surface_h /= scale_factor;
+        }
+        double scale_x = (double)thumb_area / (double)(surface_w > 0 ? surface_w : 1);
+        double scale_y = (double)thumb_area / (double)(surface_h > 0 ? surface_h : 1);
+        double scale = MIN(scale_x, scale_y);
+        int scaled_w = (int)(surface_w * scale);
+        int scaled_h = (int)(surface_h * scale);
+        int x_icon = rect->x + (rect->width - scaled_w) / 2;
+        int y_icon = rect->y + 2 + (thumb_area - scaled_h) / 2;
+
+        cairo_save(cr);
+        cairo_translate(cr, x_icon, y_icon);
+        cairo_scale(cr, scale, scale);
+        cairo_set_source_surface(cr, icon_surface, 0, 0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+
+        g_clear_pointer(&icon_surface, cairo_surface_destroy);
+    }
+
+    // Draw filename below thumbnail
+    const char *display_name = ctx->display_name ? ctx->display_name : ctx->name->str;
+    pango_layout_set_text(layout, display_name, -1);
+    pango_layout_set_width(layout, (rect->width - 4) * PANGO_SCALE);
+    pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_height(layout, -1);
+
+    int text_y = rect->y + rect->height - 18;
+    gtk_render_layout(context, cr, rect->x + 2, text_y, layout);
+
     gtk_style_context_restore(context);
 }
 
@@ -494,13 +627,20 @@ fsearch_result_view_new(void) {
     result_view->pixbuf_cache =
         g_hash_table_new_full(g_icon_hash, (GEqualFunc)g_icon_equal, g_object_unref, g_object_unref);
     result_view->app_gicon_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+    result_view->surface_cache =
+        g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)cairo_surface_destroy);
+
+    result_view->thumbnail_factory = gnome_desktop_thumbnail_factory_new(GNOME_DESKTOP_THUMBNAIL_SIZE_XXLARGE);
+
     return result_view;
 }
 
 void
 fsearch_result_view_free(FsearchResultView *result_view) {
+    g_clear_object(&result_view->thumbnail_factory);
     g_clear_pointer(&result_view->pixbuf_cache, g_hash_table_unref);
     g_clear_pointer(&result_view->app_gicon_cache, g_hash_table_unref);
+    g_clear_pointer(&result_view->surface_cache, g_hash_table_unref);
     g_clear_pointer(&result_view->row_cache, g_hash_table_unref);
     g_clear_pointer(&result_view, free);
 }

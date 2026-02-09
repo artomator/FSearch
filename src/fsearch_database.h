@@ -41,6 +41,15 @@ db_load(FsearchDatabase *db, const char *path, void (*status_cb)(const char *));
 bool
 db_scan(FsearchDatabase *db, GCancellable *cancellable, void (*status_cb)(const char *));
 
+// Targeted rescan: update only the changed directories in the existing database.
+// changed_dirs: GList of directory path strings to rescan.
+// Returns true if the rescan was successful.
+bool
+db_rescan_directories(FsearchDatabase *db, GList *changed_dirs);
+
+bool
+db_is_directory_excluded(FsearchDatabase *db, const char *path);
+
 FsearchDatabase *
 db_ref(FsearchDatabase *db);
 

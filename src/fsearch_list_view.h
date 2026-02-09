@@ -6,6 +6,11 @@
 #define ROW_PADDING_Y 4
 #define ROW_PADDING_X 3
 
+typedef enum {
+    FSEARCH_LIST_VIEW_MODE_LIST,
+    FSEARCH_LIST_VIEW_MODE_TILE,
+} FsearchListViewMode;
+
 G_BEGIN_DECLS
 
 #define FSEARCH_TYPE_LIST_VIEW (fsearch_list_view_get_type())
@@ -131,9 +136,33 @@ void
 fsearch_list_view_set_sort_func(FsearchListView *view, FsearchListViewSortFunc func, gpointer sort_func_data);
 
 void
-fsearch_list_view_set_query_tooltip_func(FsearchListView *view,
-                                         FsearchListViewQueryTooltipFunc func,
-                                         gpointer func_data);
+fsearch_list_view_set_query_tooltip_func(FsearchListView *view, FsearchListViewQueryTooltipFunc func, gpointer func_data);
 
 void
 fsearch_list_view_set_draw_row_func(FsearchListView *view, FsearchListViewDrawRowFunc func, gpointer func_data);
+
+void
+fsearch_list_view_set_min_row_height(FsearchListView *view, gint min_height);
+
+typedef void (*FsearchListViewDrawTileFunc)(cairo_t *cr,
+                                            GdkWindow *bin_window,
+                                            PangoLayout *layout,
+                                            GtkStyleContext *context,
+                                            cairo_rectangle_int_t *rect,
+                                            uint32_t row,
+                                            gboolean tile_selected,
+                                            gboolean tile_focused,
+                                            gboolean tile_hovered,
+                                            gpointer user_data);
+
+void
+fsearch_list_view_set_view_mode(FsearchListView *view, FsearchListViewMode mode);
+
+FsearchListViewMode
+fsearch_list_view_get_view_mode(FsearchListView *view);
+
+void
+fsearch_list_view_set_tile_size(FsearchListView *view, gint tile_size);
+
+void
+fsearch_list_view_set_draw_tile_func(FsearchListView *view, FsearchListViewDrawTileFunc func, gpointer func_data);

@@ -20,6 +20,7 @@
 
 #include <gtk/gtk.h>
 #include <stdbool.h>
+#include <time.h>
 
 typedef void (*FsearchFileUtilsOpenCallback)(gboolean result, const char *error_message, gpointer user_data);
 
@@ -55,7 +56,20 @@ GIcon *
 fsearch_file_utils_get_icon_for_path(const char *path);
 
 GIcon *
-fsearch_file_utils_guess_icon(const char *name, const char *path, bool is_dir);
+fsearch_file_utils_guess_icon(const char *name, const char *path, bool is_dir, gpointer thumbnail_factory, time_t mtime);
+
+void
+fsearch_file_utils_set_thumbnail_redraw_widget(GtkWidget *widget);
+
+struct FsearchDatabaseView;
+void
+fsearch_file_utils_pregenerate_thumbnails(struct FsearchDatabaseView *db_view, gpointer thumbnail_factory);
+
+void
+fsearch_file_utils_pregenerate_thumbnails_for_range(struct FsearchDatabaseView *db_view,
+                                                    gpointer thumbnail_factory,
+                                                    uint32_t viewport_start,
+                                                    uint32_t viewport_end);
 
 char *
 fsearch_file_utils_get_size_formatted(off_t size, bool show_base_2_units);

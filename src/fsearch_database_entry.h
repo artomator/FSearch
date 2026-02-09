@@ -48,6 +48,9 @@ void
 db_entry_set_mtime(FsearchDatabaseEntry *entry, time_t mtime);
 
 void
+db_entry_set_ctime(FsearchDatabaseEntry *entry, time_t ctime);
+
+void
 db_entry_set_size(FsearchDatabaseEntry *entry, off_t size);
 
 void
@@ -89,6 +92,9 @@ db_entry_append_full_path(FsearchDatabaseEntry *entry, GString *str);
 time_t
 db_entry_get_mtime(FsearchDatabaseEntry *entry);
 
+time_t
+db_entry_get_ctime(FsearchDatabaseEntry *entry);
+
 off_t
 db_entry_get_size(FsearchDatabaseEntry *entry);
 
@@ -127,6 +133,9 @@ db_entry_compare_entries_by_type(FsearchDatabaseEntry **a, FsearchDatabaseEntry 
 
 int
 db_entry_compare_entries_by_modification_time(FsearchDatabaseEntry **a, FsearchDatabaseEntry **b);
+
+int
+db_entry_compare_entries_by_creation_time(FsearchDatabaseEntry **a, FsearchDatabaseEntry **b);
 
 int
 db_entry_compare_entries_by_position(FsearchDatabaseEntry **a, FsearchDatabaseEntry **b);

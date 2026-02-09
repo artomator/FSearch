@@ -24,9 +24,9 @@
 #include <gio/gdesktopappinfo.h>
 #endif
 
+#include <gdk/gdk.h>
 #include <glib/gi18n.h>
 #include <stdint.h>
-#include <gdk/gdk.h>
 
 #ifdef GDK_WINDOWING_X11
 #include <gdk/gdkx.h>
@@ -37,10 +37,15 @@
 #include "fsearch_database_entry.h"
 #include "fsearch_file_utils.h"
 #include "fsearch_list_view.h"
+#include "fsearch_preview.h"
 #include "fsearch_statusbar.h"
 #include "fsearch_ui_utils.h"
+
 #include "fsearch_window_actions.h"
-#include "fsearch_preview.h"
+#define GNOME_DESKTOP_USE_UNSTABLE_API
+#include <libgnome-desktop/gnome-desktop-thumbnail.h>
+#include <sys/stat.h>
+#include <time.h>
 
 static void
 action_set_active_int(GActionGroup *group, const gchar *action_name, int32_t value) {
@@ -324,7 +329,6 @@ fsearch_window_action_dbus_open_folder(FsearchApplicationWindow *win) {
     }
 }
 
-
 static void
 fsearch_window_action_move_to_trash(GSimpleAction *action, GVariant *variant, gpointer user_data) {
     fsearch_delete_selection(action, variant, false, user_data);
@@ -500,11 +504,11 @@ fsearch_window_action_open_with(GSimpleAction *action, GVariant *variant, gpoint
     if (!app_id) {
         return;
     }
-    #ifdef __MACH__
+#ifdef __MACH__
     g_autoptr(GAppInfo) app_info = NULL;
-    #else
+#else
     g_autoptr(GDesktopAppInfo) app_info = g_desktop_app_info_new(app_id);
-    #endif
+#endif
 
     if (!app_info) {
         return;
@@ -581,7 +585,7 @@ fsearch_window_action_open_generic(FsearchApplicationWindow *win, bool open_pare
             }
         }
     }
-    else if(open_parent_folder && has_file_manager_on_bus) {
+    else if (open_parent_folder && has_file_manager_on_bus) {
         fsearch_window_action_dbus_open_folder(win);
     }
     else {
@@ -630,10 +634,56 @@ fsearch_window_action_open_folder(GSimpleAction *action, GVariant *variant, gpoi
     fsearch_window_action_open_generic(self, true, false);
 }
 
+static gboolean
+preview_dialog_key_press(GtkWidget *widget, GdkEventKey *event, gpointer user_data) {
+    (void)user_data;
+    if (event->keyval == GDK_KEY_Escape || event->keyval == GDK_KEY_space || event->keyval == GDK_KEY_Return
+        || event->keyval == GDK_KEY_q) {
+        gtk_widget_destroy(widget);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void
+on_preview_open_location(GtkButton *button, gpointer user_data) {
+    (void)user_data;
+    // Get the file URI stored on the dialog
+    GtkWidget *dialog = gtk_widget_get_toplevel(GTK_WIDGET(button));
+    const char *file_uri = (const char *)g_object_get_data(G_OBJECT(dialog), "file-uri");
+    if (!file_uri) {
+        return;
+    }
+
+    // Use org.freedesktop.FileManager1.ShowItems to highlight the file
+    GDBusConnection *conn = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    if (conn) {
+        GVariantBuilder uris_builder;
+        g_variant_builder_init(&uris_builder, G_VARIANT_TYPE("as"));
+        g_variant_builder_add(&uris_builder, "s", file_uri);
+
+        g_dbus_connection_call(conn,
+                               "org.freedesktop.FileManager1",
+                               "/org/freedesktop/FileManager1",
+                               "org.freedesktop.FileManager1",
+                               "ShowItems",
+                               g_variant_new("(ass)", &uris_builder, ""),
+                               NULL,
+                               G_DBUS_CALL_FLAGS_NONE,
+                               -1,
+                               NULL,
+                               NULL,
+                               NULL);
+        g_object_unref(conn);
+    }
+    gtk_widget_destroy(dialog);
+}
+
 static void
 fsearch_window_action_preview(GSimpleAction *action, GVariant *variant, gpointer user_data) {
+    (void)action;
+    (void)variant;
     FsearchApplicationWindow *self = user_data;
-    guint xid = 0;
     GList *file_list = NULL;
 
     fsearch_application_window_selection_for_each(self, prepend_full_path_to_list, &file_list);
@@ -641,16 +691,139 @@ fsearch_window_action_preview(GSimpleAction *action, GVariant *variant, gpointer
         return;
     }
 
-    GtkWidget *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(self));
-#ifdef GDK_WINDOWING_X11
-    GdkWindow *window = gtk_widget_get_window (toplevel);
-    if (GDK_IS_X11_WINDOW(window)) {
-        xid = gdk_x11_window_get_xid(gtk_widget_get_window(toplevel));
-    }
-#endif
+    const char *path = (const char *)file_list->data;
 
-    g_autofree gchar *first_selected_uri = g_filename_to_uri((char *)file_list->data, NULL, NULL);
-    fsearch_preview_call_show_file(first_selected_uri, xid, TRUE);
+    // Build preview dialog
+    GtkWidget *dialog = gtk_dialog_new();
+    gtk_window_set_transient_for(GTK_WINDOW(dialog), GTK_WINDOW(self));
+    gtk_window_set_modal(GTK_WINDOW(dialog), TRUE);
+    gtk_window_set_decorated(GTK_WINDOW(dialog), TRUE);
+    gtk_window_set_title(GTK_WINDOW(dialog), "Preview");
+    gtk_window_set_default_size(GTK_WINDOW(dialog), 420, -1);
+
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
+    gtk_box_set_spacing(GTK_BOX(content), 8);
+    gtk_container_set_border_width(GTK_CONTAINER(content), 16);
+
+    // Try to load thumbnail from GNOME cache first
+    GdkPixbuf *pixbuf = NULL;
+    g_autofree char *content_type = g_content_type_guess(path, NULL, 0, NULL);
+    g_autofree char *uri = g_filename_to_uri(path, NULL, NULL);
+    // Store URI on dialog for the "Open File Location" button
+    if (uri) {
+        g_object_set_data_full(G_OBJECT(dialog), "file-uri", g_strdup(uri), g_free);
+    }
+    int img_width = 0, img_height = 0;
+
+    struct stat st;
+    gboolean has_stat = (stat(path, &st) == 0);
+
+    // 1) Try GNOME thumbnail cache (works for videos, images, PDFs, etc.)
+    if (uri && has_stat) {
+        GnomeDesktopThumbnailFactory *factory = gnome_desktop_thumbnail_factory_new(GNOME_DESKTOP_THUMBNAIL_SIZE_LARGE);
+        if (factory) {
+            g_autofree char *thumb_path = gnome_desktop_thumbnail_factory_lookup(factory, uri, st.st_mtime);
+            if (thumb_path) {
+                pixbuf = gdk_pixbuf_new_from_file_at_scale(thumb_path, 256, 256, TRUE, NULL);
+            }
+            g_object_unref(factory);
+        }
+    }
+
+    // 2) Fallback: try loading as image directly
+    if (!pixbuf) {
+        pixbuf = gdk_pixbuf_new_from_file_at_scale(path, 256, 256, TRUE, NULL);
+    }
+
+    // 3) Try to get original resolution from imageIf it's an image
+    if (content_type && g_content_type_is_a(content_type, "image/*")) {
+        GdkPixbuf *orig = gdk_pixbuf_new_from_file(path, NULL);
+        if (orig) {
+            img_width = gdk_pixbuf_get_width(orig);
+            img_height = gdk_pixbuf_get_height(orig);
+            if (!pixbuf) {
+                pixbuf = gdk_pixbuf_scale_simple(orig, MIN(256, img_width), MIN(256, img_height), GDK_INTERP_BILINEAR);
+            }
+            g_object_unref(orig);
+        }
+    }
+
+    if (pixbuf) {
+        GtkWidget *image = gtk_image_new_from_pixbuf(pixbuf);
+        gtk_box_pack_start(GTK_BOX(content), image, FALSE, FALSE, 0);
+        g_object_unref(pixbuf);
+    }
+    else {
+        // Generic icon based on content type
+        g_autoptr(GIcon) gicon = g_content_type_get_icon(content_type ? content_type : "application/octet-stream");
+        GtkWidget *image = gtk_image_new_from_gicon(gicon, GTK_ICON_SIZE_DIALOG);
+        gtk_image_set_pixel_size(GTK_IMAGE(image), 96);
+        gtk_box_pack_start(GTK_BOX(content), image, FALSE, FALSE, 0);
+    }
+
+    // File info
+    g_autofree char *basename_str = g_path_get_basename(path);
+    g_autofree char *dirname_str = g_path_get_dirname(path);
+    g_autofree char *size_str = NULL;
+    g_autofree char *mtime_str = NULL;
+    g_autofree char *type_desc = NULL;
+
+    if (has_stat) {
+        size_str = g_format_size((guint64)st.st_size);
+        char time_buf[64];
+        struct tm *tm = localtime(&st.st_mtime);
+        strftime(time_buf, sizeof(time_buf), "%Y-%m-%d %H:%M:%S", tm);
+        mtime_str = g_strdup(time_buf);
+    }
+
+    if (content_type) {
+        type_desc = g_content_type_get_description(content_type);
+    }
+
+    // Build info string with resolution if available
+    g_autofree char *esc_basename = g_markup_escape_text(basename_str, -1);
+    g_autofree char *esc_dirname = g_markup_escape_text(dirname_str, -1);
+    GString *info = g_string_new(NULL);
+    g_string_append_printf(info, "<b>%s</b>\n\n", esc_basename);
+    g_string_append_printf(info, "<small>");
+    g_string_append_printf(info, "<b>Type:</b> %s\n", type_desc ? type_desc : "—");
+    if (img_width > 0 && img_height > 0) {
+        g_string_append_printf(info, "<b>Resolution:</b> %d × %d\n", img_width, img_height);
+    }
+    g_string_append_printf(info, "<b>Size:</b> %s\n", size_str ? size_str : "—");
+    g_string_append_printf(info, "<b>Modified:</b> %s\n", mtime_str ? mtime_str : "—");
+    g_string_append_printf(info, "<b>Path:</b> %s", esc_dirname);
+    g_string_append_printf(info, "</small>");
+
+    GtkWidget *label = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(label), info->str);
+    gtk_label_set_line_wrap(GTK_LABEL(label), TRUE);
+    gtk_label_set_line_wrap_mode(GTK_LABEL(label), PANGO_WRAP_WORD_CHAR);
+    gtk_label_set_selectable(GTK_LABEL(label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(label), 0.0);
+    gtk_box_pack_start(GTK_BOX(content), label, FALSE, FALSE, 0);
+    g_string_free(info, TRUE);
+
+    // Button bar
+    GtkWidget *btn_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_halign(btn_box, GTK_ALIGN_END);
+
+    GtkWidget *open_loc_btn = gtk_button_new_with_label("Open File Location");
+    GtkWidget *loc_icon = gtk_image_new_from_icon_name("folder-open-symbolic", GTK_ICON_SIZE_BUTTON);
+    gtk_button_set_image(GTK_BUTTON(open_loc_btn), loc_icon);
+    g_signal_connect(open_loc_btn, "clicked", G_CALLBACK(on_preview_open_location), self);
+    gtk_box_pack_end(GTK_BOX(btn_box), open_loc_btn, FALSE, FALSE, 0);
+
+    GtkWidget *close_btn = gtk_button_new_with_label("Close");
+    g_signal_connect_swapped(close_btn, "clicked", G_CALLBACK(gtk_widget_destroy), dialog);
+    gtk_box_pack_end(GTK_BOX(btn_box), close_btn, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(content), btn_box, FALSE, FALSE, 4);
+
+    // Close on Escape/Space/Enter/Q
+    g_signal_connect(dialog, "key-press-event", G_CALLBACK(preview_dialog_key_press), NULL);
+
+    gtk_widget_show_all(dialog);
     g_list_free_full(g_steal_pointer(&file_list), g_free);
 }
 

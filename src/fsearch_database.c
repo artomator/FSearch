@@ -33,11 +33,12 @@
 
 #include <inttypes.h>
 #include <stdbool.h>
-#include <stdio.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -52,7 +53,7 @@
 #define NUM_DB_ENTRIES_FOR_POOL_BLOCK 10000
 
 #define DATABASE_MAJOR_VERSION 0
-#define DATABASE_MINOR_VERSION 9
+#define DATABASE_MINOR_VERSION 10
 #define DATABASE_MAGIC_NUMBER "FSDB"
 
 struct FsearchDatabase {
@@ -152,6 +153,19 @@ db_sort_entries(FsearchDatabase *db, DynamicArray *entries, DynamicArray **sorte
         sorted_entries[DATABASE_INDEX_TYPE_MODIFICATION_TIME] = darray_copy(entries);
         darray_sort_multi_threaded(sorted_entries[DATABASE_INDEX_TYPE_MODIFICATION_TIME],
                                    (DynamicArrayCompareDataFunc)db_entry_compare_entries_by_modification_time,
+                                   cancellable,
+                                   NULL);
+        if (is_cancelled(cancellable)) {
+            return;
+        }
+    }
+
+    // Sort by actual creation time (statx btime) after a rescan.
+    // For cache loads (where ctime=0), db_load provides an mtime fallback.
+    if ((db->index_flags & DATABASE_INDEX_FLAG_CREATION_TIME) != 0) {
+        sorted_entries[DATABASE_INDEX_TYPE_CREATION_TIME] = darray_copy(entries);
+        darray_sort_multi_threaded(sorted_entries[DATABASE_INDEX_TYPE_CREATION_TIME],
+                                   (DynamicArrayCompareDataFunc)db_entry_compare_entries_by_creation_time,
                                    cancellable,
                                    NULL);
         if (is_cancelled(cancellable)) {
@@ -304,6 +318,14 @@ db_load_entry_super_elements_from_memory(const uint8_t *data_block,
         db_entry_set_mtime(entry, (time_t)mtime);
     }
 
+    if ((index_flags & DATABASE_INDEX_FLAG_CREATION_TIME) != 0) {
+        // ctime: creation time file/folder
+        int64_t ctime = 0;
+        data_block = copy_bytes_and_return_new_src(&ctime, data_block, 8);
+
+        db_entry_set_ctime(entry, (time_t)ctime);
+    }
+
     return data_block;
 }
 
@@ -357,7 +379,7 @@ db_load_entry_super_elements(FILE *fp, FsearchDatabaseEntry *entry, GString *pre
 }
 
 static bool
-db_load_header(FILE *fp) {
+db_load_header(FILE *fp, uint8_t *out_minorver) {
     char magic[5] = "";
     if (!read_element_from_file(magic, strlen(DATABASE_MAGIC_NUMBER), fp)) {
         return false;
@@ -386,6 +408,10 @@ db_load_header(FILE *fp) {
         g_debug("[db_load] invalid minor version: %d", minorver);
         g_debug("[db_load] expected minor version: <= %d", DATABASE_MINOR_VERSION);
         return false;
+    }
+
+    if (out_minorver) {
+        *out_minorver = minorver;
     }
 
     return true;
@@ -588,13 +614,21 @@ db_load(FsearchDatabase *db, const char *file_path, void (*status_cb)(const char
     DynamicArray *sorted_folders[NUM_DATABASE_INDEX_TYPES] = {NULL};
     DynamicArray *sorted_files[NUM_DATABASE_INDEX_TYPES] = {NULL};
 
-    if (!db_load_header(fp)) {
+    uint8_t db_minorver = 0;
+    if (!db_load_header(fp, &db_minorver)) {
         goto load_fail;
     }
 
     uint64_t index_flags = 0;
     if (!read_element_from_file(&index_flags, 8, fp)) {
         goto load_fail;
+    }
+
+    // Strip CREATION_TIME flag from old databases (< v0.10) that may have the
+    // flag set in memory but don't actually contain ctime bytes in entries.
+    if (db_minorver < 10) {
+        index_flags &= ~((uint64_t)DATABASE_INDEX_FLAG_CREATION_TIME);
+        g_debug("[db_load] minor version %d < 10, stripping CREATION_TIME flag", db_minorver);
     }
 
     uint32_t num_folders = 0;
@@ -674,6 +708,24 @@ db_load(FsearchDatabase *db, const char *file_path, void (*status_cb)(const char
     }
 
     db->index_flags = index_flags;
+
+    // The database file format persists ctime (birth time) values if the flag is set (version >= 0.10).
+    // If the flag is NOT set (legacy DB), we fallback to mtime.
+    if ((db->index_flags & DATABASE_INDEX_FLAG_CREATION_TIME) == 0) {
+        g_clear_pointer(&db->sorted_files[DATABASE_INDEX_TYPE_CREATION_TIME], darray_unref);
+        g_clear_pointer(&db->sorted_folders[DATABASE_INDEX_TYPE_CREATION_TIME], darray_unref);
+
+        if (db->sorted_files[DATABASE_INDEX_TYPE_MODIFICATION_TIME]) {
+            db->sorted_files[DATABASE_INDEX_TYPE_CREATION_TIME] = darray_ref(
+                db->sorted_files[DATABASE_INDEX_TYPE_MODIFICATION_TIME]);
+        }
+        if (db->sorted_folders[DATABASE_INDEX_TYPE_MODIFICATION_TIME]) {
+            db->sorted_folders[DATABASE_INDEX_TYPE_CREATION_TIME] = darray_ref(
+                db->sorted_folders[DATABASE_INDEX_TYPE_MODIFICATION_TIME]);
+        }
+    }
+    // Always ensure the flag is set in memory so runtime operations work
+    db->index_flags |= DATABASE_INDEX_FLAG_CREATION_TIME;
 
     g_clear_pointer(&fp, fclose);
 
@@ -763,6 +815,16 @@ db_save_entry_super_elements(FILE *fp,
         bytes_written += write_data_to_file(fp, &mtime, 8, 1, write_failed);
         if (*write_failed == true) {
             g_debug("[db_save] failed to save modification time");
+            goto out;
+        }
+    }
+
+    if ((index_flags & DATABASE_INDEX_FLAG_CREATION_TIME) != 0) {
+        // ctime: creation time of file/folder
+        const uint64_t ctime = db_entry_get_ctime(entry);
+        bytes_written += write_data_to_file(fp, &ctime, 8, 1, write_failed);
+        if (*write_failed == true) {
+            g_debug("[db_save] failed to save creation time");
             goto out;
         }
     }
@@ -1175,6 +1237,14 @@ directory_is_excluded(const char *name, GList *excludes) {
     return false;
 }
 
+bool
+db_is_directory_excluded(FsearchDatabase *db, const char *path) {
+    if (!db) {
+        return false;
+    }
+    return directory_is_excluded(path, db->excludes);
+}
+
 typedef struct DatabaseWalkContext {
     FsearchDatabase *db;
     GString *path;
@@ -1248,32 +1318,39 @@ db_folder_scan_recursive(DatabaseWalkContext *walk_context, FsearchDatabaseEntry
         g_string_truncate(path, path_len);
         g_string_append(path, dent->d_name);
 
-        struct stat st;
+        struct statx stx;
         int stat_flags = AT_SYMLINK_NOFOLLOW;
 #ifdef AT_NO_AUTOMOUNT
         stat_flags |= AT_NO_AUTOMOUNT;
 #endif
-        if (fstatat(dir_fd, dent->d_name, &st, stat_flags)) {
+        if (statx(dir_fd, dent->d_name, stat_flags, STATX_BASIC_STATS | STATX_BTIME, &stx)) {
             g_debug("[db_scan] can't stat: %s", path->str);
             continue;
         }
 
-        if (walk_context->one_filesystem && walk_context->root_device_id != st.st_dev) {
+        if (walk_context->one_filesystem
+            && walk_context->root_device_id != makedev(stx.stx_dev_major, stx.stx_dev_minor)) {
             g_debug("[db_scan] different filesystem, skipping: %s", path->str);
             continue;
         }
 
-        const bool is_dir = S_ISDIR(st.st_mode);
-        if (is_dir && directory_is_excluded(path->str, db->excludes)) {
+        const bool is_dir = S_ISDIR(stx.stx_mode);
+        if (is_dir && db_is_directory_excluded(db, path->str)) {
             g_debug("[db_scan] excluded directory: %s", path->str);
             continue;
         }
+
+        // Get "file appearance" time: when this file was placed on this filesystem.
+        // - btime (birth time): true inode creation time, available on ext4/btrfs
+        // - stx_ctime (change time): updated when inode is created (copy/move), available everywhere incl. NTFS
+        time_t btime = (stx.stx_mask & STATX_BTIME) ? stx.stx_btime.tv_sec : stx.stx_ctime.tv_sec;
 
         if (is_dir) {
             FsearchDatabaseEntry *entry = fsearch_memory_pool_malloc(db->folder_pool);
             db_entry_set_name(entry, dent->d_name);
             db_entry_set_type(entry, DATABASE_ENTRY_TYPE_FOLDER);
-            db_entry_set_mtime(entry, st.st_mtime);
+            db_entry_set_mtime(entry, stx.stx_mtime.tv_sec);
+            db_entry_set_ctime(entry, btime);
             db_entry_set_parent(entry, parent);
 
             darray_add_item(db->sorted_folders[DATABASE_INDEX_TYPE_NAME], entry);
@@ -1283,8 +1360,9 @@ db_folder_scan_recursive(DatabaseWalkContext *walk_context, FsearchDatabaseEntry
         else {
             FsearchDatabaseEntry *file_entry = fsearch_memory_pool_malloc(db->file_pool);
             db_entry_set_name(file_entry, dent->d_name);
-            db_entry_set_size(file_entry, st.st_size);
-            db_entry_set_mtime(file_entry, st.st_mtime);
+            db_entry_set_size(file_entry, stx.stx_size);
+            db_entry_set_mtime(file_entry, stx.stx_mtime.tv_sec);
+            db_entry_set_ctime(file_entry, btime);
             db_entry_set_type(file_entry, DATABASE_ENTRY_TYPE_FILE);
             db_entry_set_parent(file_entry, parent);
             db_entry_update_parent_size(file_entry);
@@ -1609,6 +1687,165 @@ db_get_thread_pool(FsearchDatabase *db) {
     return db->thread_pool;
 }
 
+// Find a folder entry whose full path matches the given path.
+// Returns NULL if not found.
+static FsearchDatabaseEntryFolder *
+db_find_folder_by_path(FsearchDatabase *db, const char *target_path) {
+    DynamicArray *folders = db->sorted_folders[DATABASE_INDEX_TYPE_NAME];
+    if (!folders) {
+        return NULL;
+    }
+    const uint32_t n = darray_get_num_items(folders);
+    for (uint32_t i = 0; i < n; i++) {
+        FsearchDatabaseEntry *entry = darray_get_item(folders, i);
+        if (!entry) {
+            continue;
+        }
+        g_autoptr(GString) path = db_entry_get_path_full(entry);
+        if (path && strcmp(path->str, target_path) == 0) {
+            return (FsearchDatabaseEntryFolder *)entry;
+        }
+    }
+    return NULL;
+}
+
+bool
+db_rescan_directories(FsearchDatabase *db, GList *changed_dirs) {
+    g_assert(db);
+    if (!changed_dirs) {
+        return false;
+    }
+
+    g_mutex_lock(&db->mutex);
+
+    // Step 1: Find folder entries for each changed dir path
+    GHashTable *changed_parents = g_hash_table_new(g_direct_hash, g_direct_equal);
+    for (GList *l = changed_dirs; l; l = l->next) {
+        const char *dir_path = l->data;
+        FsearchDatabaseEntryFolder *folder = db_find_folder_by_path(db, dir_path);
+        if (folder) {
+            g_hash_table_add(changed_parents, folder);
+            g_debug("[db_rescan] Found folder entry for: %s", dir_path);
+        }
+        else {
+            g_debug("[db_rescan] Folder not found in DB: %s", dir_path);
+        }
+    }
+
+    if (g_hash_table_size(changed_parents) == 0) {
+        g_hash_table_destroy(changed_parents);
+        g_mutex_unlock(&db->mutex);
+        g_debug("[db_rescan] No matching folders found, skipping");
+        return false;
+    }
+
+    // Step 2: Rebuild sorted_files[NAME] — keep entries NOT in changed set, skip others
+    DynamicArray *old_files = db->sorted_files[DATABASE_INDEX_TYPE_NAME];
+    DynamicArray *new_files = darray_new(old_files ? darray_get_num_items(old_files) : 1024);
+    if (old_files) {
+        const uint32_t n = darray_get_num_items(old_files);
+        for (uint32_t i = 0; i < n; i++) {
+            FsearchDatabaseEntry *entry = darray_get_item(old_files, i);
+            FsearchDatabaseEntryFolder *parent = db_entry_get_parent(entry);
+            if (!g_hash_table_contains(changed_parents, parent)) {
+                darray_add_item(new_files, entry);
+            }
+            else {
+                // Free the old entry back to the pool
+                fsearch_memory_pool_free(db->file_pool, entry, true);
+            }
+        }
+    }
+
+    // Step 3: Re-scan each changed directory
+    for (GList *l = changed_dirs; l; l = l->next) {
+        const char *dir_path = l->data;
+        FsearchDatabaseEntryFolder *parent = db_find_folder_by_path(db, dir_path);
+        if (!parent) {
+            continue;
+        }
+
+        // Reset parent's file/folder counts
+        // (They'll be updated as we add entries)
+
+        DIR *dir = opendir(dir_path);
+        if (!dir) {
+            g_debug("[db_rescan] Failed to open: %s", dir_path);
+            continue;
+        }
+
+        int dir_fd = dirfd(dir);
+        struct dirent *dent;
+        while ((dent = readdir(dir))) {
+            if (!strcmp(dent->d_name, ".") || !strcmp(dent->d_name, "..")) {
+                continue;
+            }
+            if (db->exclude_hidden && dent->d_name[0] == '.') {
+                continue;
+            }
+            if (file_is_excluded(dent->d_name, db->exclude_files)) {
+                continue;
+            }
+
+            const size_t d_name_len = strlen(dent->d_name);
+            if (d_name_len >= 256) {
+                continue;
+            }
+
+            struct statx stx;
+            int stat_flags = AT_SYMLINK_NOFOLLOW;
+#ifdef AT_NO_AUTOMOUNT
+            stat_flags |= AT_NO_AUTOMOUNT;
+#endif
+            if (statx(dir_fd, dent->d_name, stat_flags, STATX_BASIC_STATS | STATX_BTIME, &stx)) {
+                continue;
+            }
+
+            time_t btime = (stx.stx_mask & STATX_BTIME) ? stx.stx_btime.tv_sec : stx.stx_ctime.tv_sec;
+
+            const bool is_dir = S_ISDIR(stx.stx_mode);
+            if (is_dir) {
+                // For targeted rescan we only update files, not subdirectories
+                // (subdirectory structure changes are rare and handled by full rescan)
+                continue;
+            }
+
+            FsearchDatabaseEntry *file_entry = fsearch_memory_pool_malloc(db->file_pool);
+            db_entry_set_name(file_entry, dent->d_name);
+            db_entry_set_size(file_entry, stx.stx_size);
+            db_entry_set_mtime(file_entry, stx.stx_mtime.tv_sec);
+            db_entry_set_ctime(file_entry, btime);
+            db_entry_set_type(file_entry, DATABASE_ENTRY_TYPE_FILE);
+            db_entry_set_parent(file_entry, parent);
+
+            darray_add_item(new_files, file_entry);
+        }
+        closedir(dir);
+
+        g_debug("[db_rescan] Rescanned: %s", dir_path);
+    }
+
+    // Step 4: Free old secondary sorted arrays (keep NAME for replacement)
+    for (uint32_t i = 1; i < NUM_DATABASE_INDEX_TYPES; i++) {
+        g_clear_pointer(&db->sorted_files[i], darray_unref);
+        g_clear_pointer(&db->sorted_folders[i], darray_unref);
+    }
+
+    // Replace NAME array
+    g_clear_pointer(&db->sorted_files[DATABASE_INDEX_TYPE_NAME], darray_unref);
+    db->sorted_files[DATABASE_INDEX_TYPE_NAME] = new_files;
+
+    // Step 5: Re-sort all arrays
+    db_sort(db, NULL);
+    db_entry_update_folder_indices(db);
+
+    g_hash_table_destroy(changed_parents);
+    g_mutex_unlock(&db->mutex);
+
+    g_debug("[db_rescan] Targeted rescan complete (%u files)", darray_get_num_items(new_files));
+    return true;
+}
+
 bool
 db_scan(FsearchDatabase *db, GCancellable *cancellable, void (*status_cb)(const char *)) {
     g_assert(db);
@@ -1620,6 +1857,7 @@ db_scan(FsearchDatabase *db, GCancellable *cancellable, void (*status_cb)(const 
     db->index_flags |= DATABASE_INDEX_FLAG_NAME;
     db->index_flags |= DATABASE_INDEX_FLAG_SIZE;
     db->index_flags |= DATABASE_INDEX_FLAG_MODIFICATION_TIME;
+    db->index_flags |= DATABASE_INDEX_FLAG_CREATION_TIME;
 
     db->sorted_files[DATABASE_INDEX_TYPE_NAME] = darray_new(1024);
     db->sorted_folders[DATABASE_INDEX_TYPE_NAME] = darray_new(1024);

@@ -15,6 +15,7 @@ struct FsearchDatabaseEntry {
     char *name;
     off_t size;
     time_t mtime;
+    time_t ctime; // birth/creation time (from statx btime)
 
     // idx: index of this entry in the sorted list at pos DATABASE_INDEX_TYPE_NAME
     uint32_t idx;
@@ -119,6 +120,11 @@ db_entry_append_full_path(FsearchDatabaseEntry *entry, GString *str) {
 time_t
 db_entry_get_mtime(FsearchDatabaseEntry *entry) {
     return entry ? entry->mtime : 0;
+}
+
+time_t
+db_entry_get_ctime(FsearchDatabaseEntry *entry) {
+    return entry ? entry->ctime : 0;
 }
 
 off_t
@@ -277,6 +283,11 @@ db_entry_compare_entries_by_modification_time(FsearchDatabaseEntry **a, FsearchD
 }
 
 int
+db_entry_compare_entries_by_creation_time(FsearchDatabaseEntry **a, FsearchDatabaseEntry **b) {
+    return ((*a)->ctime > (*b)->ctime) ? 1 : -1;
+}
+
+int
 db_entry_compare_entries_by_position(FsearchDatabaseEntry **a, FsearchDatabaseEntry **b) {
     return 0;
 }
@@ -336,6 +347,11 @@ db_entry_compare_entries_by_name(FsearchDatabaseEntry **a, FsearchDatabaseEntry 
 void
 db_entry_set_mtime(FsearchDatabaseEntry *entry, time_t mtime) {
     entry->mtime = mtime;
+}
+
+void
+db_entry_set_ctime(FsearchDatabaseEntry *entry, time_t ctime) {
+    entry->ctime = ctime;
 }
 
 void

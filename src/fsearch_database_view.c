@@ -195,6 +195,12 @@ db_view_register_database(FsearchDatabaseView *view, FsearchDatabase *db) {
     g_assert(db);
 
     if (db == view->db) {
+        // Same database object — just refresh search (e.g. after targeted rescan)
+        db_view_lock(view);
+        view->files = db_get_files(db);
+        view->folders = db_get_folders(db);
+        db_view_search(view, false);
+        db_view_unlock(view);
         return;
     }
 
@@ -231,7 +237,6 @@ db_view_register_database(FsearchDatabaseView *view, FsearchDatabase *db) {
     view->folders = db_get_folders(db);
 
     db_view_search(view, false);
-    db_view_sort(view, view->sort_order, view->sort_type);
 
     db_view_unlock(view);
 }
@@ -376,6 +381,9 @@ get_sort_func(FsearchDatabaseIndexType sort_order) {
         break;
     case DATABASE_INDEX_TYPE_MODIFICATION_TIME:
         func = (DynamicArrayCompareDataFunc)db_entry_compare_entries_by_modification_time;
+        break;
+    case DATABASE_INDEX_TYPE_CREATION_TIME:
+        func = (DynamicArrayCompareDataFunc)db_entry_compare_entries_by_creation_time;
         break;
     default:
         func = (DynamicArrayCompareDataFunc)db_entry_compare_entries_by_position;

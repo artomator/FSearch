@@ -30,6 +30,7 @@ libfsearch_sources = [
     'fsearch_list_view.c',
     'fsearch_listview_popup.c',
     'fsearch_memory_pool.c',
+    'fsearch_monitor.c',
     'fsearch_preferences_ui.c',
     'fsearch_preferences_widgets.c',
     'fsearch_query.c',
@@ -64,6 +65,7 @@ fsearch_deps = [
     dependency('gtk+-3.0', version: '>= 3.18'),
     dependency('libpcre2-8', version: '>= 10.21'),
     dependency('icu-uc', version: '>= 3.8'),
+    dependency('gnome-desktop-3.0'),
 ]
 
 libfsearch = static_library(

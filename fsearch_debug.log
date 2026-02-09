@@ -1,0 +1,66 @@
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:06.252: [monitor] Created (inotify_fd=5, debounce=2000ms)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:07.235: [monitor] Setting up watches after database load...
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:07.235: [monitor] Cleared all watches (fd recreated)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:07.235: [monitor] Recursively watching: /home/spirtoszyk
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:07.235: [monitor] Recursively watching: /run/media/spirtoszyk/E6A6E7A4A6E77409
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:09.642: [monitor] Recursively watching: /run/media/spirtoszyk/2E9E2FC69E2F8605
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:10.677: [monitor] Recursively watching: /run/media/spirtoszyk/2E60E9E160E9AFAF
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:14.430: [monitor] Recursively watching: /run/media/spirtoszyk/AC2A08412A080AD2
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:18.152: [monitor] Recursively watching: /mnt/TeraOcta
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:18.227: [monitor] Started with 790345 watches
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:19.160: Negative content width -12 (allocation 1, extents 7x6) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:19.160: Negative content height -12 (allocation 1, extents 6x7) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:19.166: Negative content width -12 (allocation 1, extents 7x6) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:19.166: Negative content height -12 (allocation 1, extents 6x7) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:27.287: Negative content width -12 (allocation 1, extents 7x6) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:27.287: Negative content height -12 (allocation 1, extents 6x7) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:27.287: Negative content width -12 (allocation 1, extents 7x6) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): Gtk-WARNING **: 18:24:27.287: Negative content height -12 (allocation 1, extents 6x7) while allocating gadget (node button, owner GtkButton)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:56.729: [monitor] Filesystem change detected, triggering database update
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:56.729: [scan_debug] === database_scan_and_save START ===
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:56.729: [monitor_stop] Setting running=0
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:56.729: [monitor_stop] Writing to stop pipe...
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:56.729: [monitor_stop] Stop pipe written OK
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:56.729: [monitor_stop] Joining reader thread...
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:56.729: [monitor_stop] Reader thread joined OK
+
+** (io.github.cboxdoerfer.FSearch:2830169): WARNING **: 18:24:56.729: [monitor_stop] Stop complete
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:56.729: [scan_debug] Monitor stopped (watches preserved)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:24:56.730: [scan_debug] Starting db_scan...
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-database-WARNING **: 18:24:56.924: [db_scan] file name too long, skipping: "FC2-PPV-4239268 顔出し！！某有名女学院を卒業し、その美貌が故に苦労を知らずに育った世間知らずのお嬢様・・・大自然の中で快楽に溺れ絶頂を繰り返す美女に生中出し！！〜 もう一つのストーリー 〜.mp4" (len: 274)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-database-WARNING **: 18:25:10.717: [db_scan] file name too long, skipping: "FC2-PPV-4239268 顔出し！！某有名女学院を卒業し、その美貌が故に苦労を知らずに育った世間知らずのお嬢様・・・大自然の中で快楽に溺れ絶頂を繰り返す美女に生中出し！！〜 もう一つのストーリー 〜.mp4" (len: 274)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-database-WARNING **: 18:25:12.304: [db_scan] file name too long, skipping: "😆 😅 😂 🤣 🥲 🥹 ☺️ 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘  😆 😅 😂 🤣 🥲 🥹 ☺️ 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘  😆 😅 😂 🤣 🥲 🥹 ☺️ 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘  😆 😅 😂 🤣 🥲 🥹 ☺️ 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘  😆 😅 😂 🤣 🥲 🥹 ☺️.jpg" (len: 372)
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:25:37.442: [scan_debug] db_scan finished, successful=1
+
+(io.github.cboxdoerfer.FSearch:2830169): fsearch-application-WARNING **: 18:25:37.442: [scan_debug] Starting db_save...

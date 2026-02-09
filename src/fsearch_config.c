@@ -258,6 +258,7 @@ config_load(FsearchConfig *config) {
         // Columns
         if (config->restore_column_config) {
             config->show_listview_icons = config_load_boolean(key_file, "Interface", "show_listview_icons", true);
+            config->thumbnail_height = config_load_integer(key_file, "Interface", "thumbnail_height", 0);
             config->show_path_column = config_load_boolean(key_file, "Interface", "show_path_column", true);
             config->show_type_column = config_load_boolean(key_file, "Interface", "show_type_column", false);
             config->show_extension_column = config_load_boolean(key_file, "Interface", "show_extension_column", true);
@@ -266,6 +267,7 @@ config_load(FsearchConfig *config) {
         }
         else {
             config->show_listview_icons = true;
+            config->thumbnail_height = 0;
             config->show_path_column = true;
             config->show_type_column = false;
             config->show_extension_column = true;
@@ -371,6 +373,7 @@ config_load_default(FsearchConfig *config) {
 
     // Columns
     config->show_listview_icons = true;
+    config->thumbnail_height = 0;
     config->show_path_column = true;
     config->show_type_column = false;
     config->show_extension_column = false;
@@ -556,6 +559,7 @@ config_save(FsearchConfig *config) {
 
     // Columns visibility
     g_key_file_set_boolean(key_file, "Interface", "show_listview_icons", config->show_listview_icons);
+    g_key_file_set_integer(key_file, "Interface", "thumbnail_height", config->thumbnail_height);
     g_key_file_set_boolean(key_file, "Interface", "show_path_column", config->show_path_column);
     g_key_file_set_boolean(key_file, "Interface", "show_type_column", config->show_type_column);
     g_key_file_set_boolean(key_file, "Interface", "show_extension_column", config->show_extension_column);
@@ -737,7 +741,8 @@ config_cmp(FsearchConfig *c1, FsearchConfig *c2) {
         result.search_config_changed = true;
     }
     if (c1->highlight_search_terms != c2->highlight_search_terms || c1->show_listview_icons != c2->show_listview_icons
-        || c1->single_click_open != c2->single_click_open || c1->enable_list_tooltips != c2->enable_list_tooltips) {
+        || c1->single_click_open != c2->single_click_open || c1->enable_list_tooltips != c2->enable_list_tooltips
+        || c1->thumbnail_height != c2->thumbnail_height) {
         result.listview_config_changed = true;
     }
 
